@@ -12,6 +12,9 @@ import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import java.util.stream.Collectors;
 import org.springframework.ai.vectorstore.SearchRequest;
+import java.security.Principal;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 
 
 @RestController
@@ -31,13 +34,16 @@ public class ApiController {
         return "ScholarSync is running";
     }
 
-    @GetMapping("/chat")
-    String chat(@RequestParam String q){
-        return chat.prompt().user(q).call().content();
-    }
 
+//    upload
     @PostMapping("/documents")
-    Map<String , Object> upload(@RequestParam MultipartFile file){
+    Map<String, Object> upload(@RequestParam MultipartFile file, @RequestParam String role,
+                               @RequestParam String department, Principal p) {
+        Access me = Access.of(p.getName());
+        if (me.role().equals("STUDENT") || !me.roles().contains(role)
+                || !me.departments().contains(department)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        }
         String name = file.getOriginalFilename();
 
         List<Document> pages = new PagePdfDocumentReader(file.getResource()).get().stream().filter(d -> d.getText() != null && !d.getText().isBlank()).toList();
@@ -46,21 +52,29 @@ public class ApiController {
         }
 
         pages.forEach(d -> d.getMetadata().put("fileName", name));
+        pages.forEach(d -> d.getMetadata().put("role", role));
+        pages.forEach(d -> d.getMetadata().put("department", department));
 
         List<Document> chunks = TokenTextSplitter.builder().withChunkSize(500).build().apply(pages);
 
-        store.delete(new FilterExpressionBuilder().eq("filename", name).build());
+        var f = new FilterExpressionBuilder();
+        store.delete(f.and(f.eq("fileName", name),
+                f.and(f.eq("role", role), f.eq("department", department))).build());
+
         store.add(chunks);
 
-        return Map.of("filename", name , "pages" , pages.size(), "chunks" , chunks.size());
+        return Map.of("fileName", name, "pages", pages.size(), "chunks", chunks.size());
 
     }
 
     @GetMapping("/ask")
-    Map<String, Object> ask(@RequestParam String q) {
-        // 1. Find the most relevant chunks
+    Map<String, Object> ask(@RequestParam String q, Principal p) {
+        Access me = Access.of(p.getName());
+        var f = new FilterExpressionBuilder();
         List<Document> found = store.similaritySearch(SearchRequest.builder()
-                .query(q).topK(5).similarityThreshold(0.4).build());
+                .query(q).topK(3).similarityThreshold(0.4)
+                .filterExpression(f.and(f.in("role", me.roles()), f.in("department", me.departments())).build())
+                .build());
         if (found.isEmpty()) {
             return Map.of("answer", "I could not find this in the documents.", "sources", List.of());
         }
@@ -77,8 +91,8 @@ public class ApiController {
 
         // 3. Ask the model
         String answer = chat.prompt()
-                .system("You are a study assistant. Use the context to answer the question in 3 to 5 simple sentences. "
-                        + "Only if the context has nothing about the question, reply exactly: Not found in the notes.")                .user("Context:\n" + context + "\n\nQuestion: " + q)
+                .system("You are a study assistant. Explain the answer in 2 to 4 simple sentences using the context.")
+                .user("Context:\n" + context + "\n\nQuestion: " + q)
                 .call()
                 .content();
 
